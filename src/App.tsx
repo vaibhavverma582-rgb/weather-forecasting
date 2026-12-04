@@ -486,7 +486,7 @@ export default function App() {
             Mausam Atlas · Open-Meteo Global Ensembles (GFS · ECMWF IFS · ICON) &amp; ERA5 Reanalysis
           </span>
           <span className="font-mono">
-            Grid endpoints: /grids/gfs25 · /grids/gfs50 · /grids/hycom
+            Grid endpoints: /api/grids/gfs25 · /api/grids/gfs50 · /api/grids/hycom
           </span>
         </div>
       </footer>

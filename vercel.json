@@ -1,0 +1,30 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "vite",
+  "buildCommand": "npm run build",
+  "outputDirectory": "dist",
+  "headers": [
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Access-Control-Allow-Methods", "value": "GET, OPTIONS" },
+        { "key": "Access-Control-Allow-Headers", "value": "Content-Type, Accept" }
+      ]
+    }
+  ],
+  "rewrites": [
+    {
+      "source": "/snapshot.json",
+      "destination": "/api/snapshot"
+    },
+    {
+      "source": "/grids/:dataset",
+      "destination": "/api/grids/:dataset"
+    },
+    {
+      "source": "/((?!api/|grids/|assets/|snapshot\\.json|.*\\..*).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

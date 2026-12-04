@@ -79,14 +79,24 @@ export const GridRelayPanel: React.FC<GridRelayPanelProps> = ({
       accept: 'netcdf',
     });
 
-    const endpoint = `/grids/${datasetId}?${qs.toString()}`;
+    const endpoint = `/api/grids/${datasetId}?${qs.toString()}`;
     setLastUrl(endpoint);
 
     try {
       const response = await fetch(endpoint);
       if (!response.ok) {
-        const msg = await response.text();
-        throw new Error(msg || `Relay returned HTTP ${response.status}`);
+        const contentType = response.headers.get('content-type') ?? '';
+        let msg = `Relay returned HTTP ${response.status}`;
+        if (contentType.includes('application/json')) {
+          const payload = await response.json().catch(() => null);
+          if (payload && typeof payload.error === 'string') {
+            msg = payload.error;
+          }
+        } else {
+          const text = await response.text().catch(() => '');
+          if (text) msg = text;
+        }
+        throw new Error(msg);
       }
       const buffer = await response.arrayBuffer();
       const parsed = parseNetCDF3(buffer, activeVar.id);
@@ -188,7 +198,7 @@ export const GridRelayPanel: React.FC<GridRelayPanelProps> = ({
           </p>
         </div>
         <span className="text-xs font-mono text-slate-500">
-          /grids/{datasetId}
+          /api/grids/{datasetId}
         </span>
       </div>
 
