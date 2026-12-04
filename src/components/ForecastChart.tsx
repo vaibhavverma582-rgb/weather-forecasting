@@ -22,15 +22,15 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
 
   if (!days || days.length === 0) {
     return (
-      <div className="h-56 flex items-center justify-center text-sm text-slate-500 border border-slate-200 rounded-lg bg-slate-50">
+      <div className="h-44 flex items-center justify-center text-xs text-slate-500 dark:text-[#94A3B8] border border-slate-200 dark:border-[#243449] rounded-md bg-slate-50 dark:bg-[#111E30]">
         No forecast data available.
       </div>
     );
   }
 
-  const width = 640;
-  const height = 240;
-  const pad = { top: 20, right: 20, bottom: 32, left: 46 };
+  const width = 420;
+  const height = 190;
+  const pad = { top: 16, right: 16, bottom: 26, left: 38 };
   const plotW = width - pad.left - pad.right;
   const plotH = height - pad.top - pad.bottom;
 
@@ -46,7 +46,10 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
   const rawMin = allValues.length ? Math.min(...allValues) : 0;
   const rawMax = allValues.length ? Math.max(...allValues) : 10;
   const padding = Math.max(1, (rawMax - rawMin) * 0.18);
-  const yMin = metric === 'rain' || metric === 'wind' ? Math.max(0, Math.floor(rawMin - padding * 0.4)) : Math.floor(rawMin - padding);
+  const yMin =
+    metric === 'rain' || metric === 'wind'
+      ? Math.max(0, Math.floor(rawMin - padding * 0.4))
+      : Math.floor(rawMin - padding);
   const yMax = Math.ceil(rawMax + padding);
   const ySpan = Math.max(1, yMax - yMin);
 
@@ -77,18 +80,17 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
   const activeDay = days[Math.min(activeIdx, days.length - 1)];
 
   return (
-    <div className="space-y-3">
-      {/* Legend & active crosshair readout */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-4 text-slate-600">
-          <span className="inline-flex items-center gap-1.5 font-medium text-slate-900">
-            <span className="w-4 h-0.5 bg-blue-700 inline-block" />
-            Calibrated Blend
+    <div className="space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-3 text-slate-600 dark:text-[#94A3B8]">
+          <span className="inline-flex items-center gap-1.5 font-medium text-slate-900 dark:text-[#F8FAFC]">
+            <span className="w-3.5 h-0.5 bg-cyan-600 dark:bg-[#22D3EE] inline-block" />
+            Blend
           </span>
           {MODELS.map((m) => (
-            <span key={m} className="inline-flex items-center gap-1.5">
+            <span key={m} className="inline-flex items-center gap-1">
               <span
-                className="w-3.5 h-0 inline-block border-t-2 border-dashed"
+                className="w-3 h-0 inline-block border-t-2 border-dashed"
                 style={{ borderColor: MODEL_STYLES[m].color }}
               />
               {m}
@@ -96,11 +98,11 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
           ))}
         </div>
         {activeDay && (
-          <div className="font-mono tabular-nums text-slate-600">
-            <span className="font-medium text-slate-900">{formatShortDate(activeDay.date)}</span>
-            <span className="mx-1.5 text-slate-300">·</span>
-            <span className="text-blue-700 font-semibold">
-              Blend {activeDay[metric]?.toFixed(1) ?? '—'} {metricMeta.unit}
+          <div className="font-mono tabular-nums text-slate-600 dark:text-[#94A3B8]">
+            <span>{formatShortDate(activeDay.date)}</span>
+            <span className="mx-1 text-slate-400">·</span>
+            <span className="text-cyan-700 dark:text-[#22D3EE] font-semibold">
+              {activeDay[metric]?.toFixed(1) ?? '—'} {metricMeta.unit}
             </span>
           </div>
         )}
@@ -113,7 +115,6 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
           role="img"
           aria-label={`7-day ${metricMeta.label} multi-model comparison chart`}
         >
-          {/* Horizontal gridlines & Y ticks */}
           {ticks.map((tick, i) => {
             const y = yPos(tick);
             return (
@@ -123,14 +124,14 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
                   y1={y}
                   x2={width - pad.right}
                   y2={y}
-                  stroke="#E2E8F0"
+                  className="stroke-slate-200 dark:stroke-[#243449]"
                   strokeWidth={1}
                 />
                 <text
-                  x={pad.left - 8}
-                  y={y + 3.5}
+                  x={pad.left - 6}
+                  y={y + 3}
                   textAnchor="end"
-                  className="fill-slate-500 text-[10px] font-mono tabular-nums"
+                  className="fill-slate-500 dark:fill-[#94A3B8] text-[9px] font-mono tabular-nums"
                 >
                   {tick.toFixed(0)}
                 </text>
@@ -138,41 +139,38 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
             );
           })}
 
-          {/* Vertical hairline on selected / hovered day */}
           <line
             x1={xPos(activeIdx)}
             y1={pad.top}
             x2={xPos(activeIdx)}
             y2={height - pad.bottom}
-            stroke="#94A3B8"
+            className="stroke-slate-400 dark:stroke-[#94A3B8]"
+            strokeOpacity={0.5}
             strokeWidth={1}
             strokeDasharray="3 3"
           />
 
-          {/* Individual NWP model dashed series */}
           {MODELS.map((m) => (
             <path
               key={m}
               d={buildPath((d) => d.models[m]?.[metric] ?? null)}
               fill="none"
               stroke={MODEL_STYLES[m].color}
-              strokeWidth={1.6}
+              strokeWidth={1.5}
               strokeDasharray={MODEL_STYLES[m].strokeDash}
               strokeOpacity={0.85}
             />
           ))}
 
-          {/* Primary solid Calibrated Blend series */}
           <path
             d={buildPath((d) => d[metric])}
             fill="none"
-            stroke="#1D4ED8"
-            strokeWidth={2.5}
+            className="stroke-cyan-600 dark:stroke-[#22D3EE]"
+            strokeWidth={2.2}
             strokeLinejoin="round"
             strokeLinecap="round"
           />
 
-          {/* Interactive data nodes & hit columns */}
           {days.map((d, idx) => {
             const x = xPos(idx);
             const v = d[metric];
@@ -186,18 +184,23 @@ export const ForecastChart: React.FC<ForecastChartProps> = ({
                   <circle
                     cx={x}
                     cy={yPos(v)}
-                    r={isSelected ? 4.5 : isActive ? 4 : 3}
-                    fill={isSelected ? '#1D4ED8' : '#FFFFFF'}
-                    stroke="#1D4ED8"
-                    strokeWidth={2}
+                    r={isSelected ? 4 : isActive ? 3.5 : 2.5}
+                    className={
+                      isSelected
+                        ? 'fill-cyan-600 dark:fill-[#22D3EE] stroke-white dark:stroke-[#070D19]'
+                        : 'fill-white dark:fill-[#111E30] stroke-cyan-600 dark:stroke-[#22D3EE]'
+                    }
+                    strokeWidth={1.8}
                   />
                 )}
                 <text
                   x={x}
-                  y={height - 10}
+                  y={height - 8}
                   textAnchor="middle"
-                  className={`text-[10px] font-mono tabular-nums ${
-                    isSelected ? 'fill-slate-900 font-semibold' : 'fill-slate-500'
+                  className={`text-[9px] font-mono tabular-nums ${
+                    isSelected
+                      ? 'fill-slate-900 dark:fill-[#F8FAFC] font-semibold'
+                      : 'fill-slate-500 dark:fill-[#94A3B8]'
                   }`}
                 >
                   {formatDayOnly(d.date)}

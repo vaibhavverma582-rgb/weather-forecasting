@@ -1,60 +1,176 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
-import type { AtlasSnapshot, CityId, MetricKey, ModelName } from './types.ts';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Cpu,
+  Globe,
+  Layers,
+  Map as MapIcon,
+  MapPin,
+  Moon,
+  PanelRightClose,
+  PanelRightOpen,
+  RefreshCw,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react';
+import type {
+  AtlasSnapshot,
+  CityId,
+  GeocodingResult,
+  GlobalFieldData,
+  MetricKey,
+  ModelName,
+  PointForecastData,
+  SelectedLocation,
+  WeatherLayerId,
+} from './types.ts';
 import {
   METRICS,
   METRIC_BY_KEY,
-  MODEL_STYLES,
   STATIONS,
   STATION_BY_ID,
   formatShortDate,
 } from './data/stations.ts';
-import { IndiaAtlasMap } from './components/IndiaAtlasMap.tsx';
+import { FORECAST_HOUR_STEPS } from './data/layers.ts';
+import { GlobeViewport } from './components/GlobeViewport.tsx';
+import { LayerSidebar } from './components/LayerSidebar.tsx';
+import { TimelineBar } from './components/TimelineBar.tsx';
+import { HourlyAnalyticsCharts } from './components/HourlyAnalyticsCharts.tsx';
 import { ForecastChart } from './components/ForecastChart.tsx';
 import { CalibrationPanel } from './components/CalibrationPanel.tsx';
-import {
-  GridRelayPanel,
-  type ActiveGridOverlay,
-} from './components/GridRelayPanel.tsx';
+import { GridRelayPanel } from './components/GridRelayPanel.tsx';
+
+type RightTab = 'analytics' | 'ensemble' | 'calibration' | 'relay';
 
 const MODELS: ModelName[] = ['ECMWF', 'GFS', 'ICON'];
+const SPEEDS: (0.5 | 1 | 2)[] = [0.5, 1, 2];
+
+function readStoredTheme(): 'dark' | 'light' {
+  try {
+    return localStorage.getItem('mausam-theme') === 'light' ? 'light' : 'dark';
+  } catch {
+    return 'dark';
+  }
+}
+
+function readStoredLowPerf(): boolean {
+  try {
+    return localStorage.getItem('mausam-lowperf') === '1';
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
+  // Persistent theme & performance preferences
+  const [theme, setTheme] = useState<'dark' | 'light'>(readStoredTheme);
+  const [lowPerf, setLowPerf] = useState<boolean>(readStoredLowPerf);
+
+  // Viewport & panel controls
+  const [projection, setProjection] = useState<'globe' | 'mercator'>('globe');
+  const [leftOpen, setLeftOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
+  const [rightOpen, setRightOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : false
+  );
+  const [rightTab, setRightTab] = useState<RightTab>('analytics');
+
+  // Map layer & timeline state
+  const [activeLayer, setActiveLayer] = useState<WeatherLayerId>('temp');
+  const [opacity, setOpacity] = useState<number>(0.72);
+  const [showParticles, setShowParticles] = useState<boolean>(true);
+  const [showGraticule, setShowGraticule] = useState<boolean>(true);
+  const [showBordersLabels, setShowBordersLabels] = useState<boolean>(true);
+  const [autoRotate, setAutoRotate] = useState<boolean>(false);
+
+  const [stepIndex, setStepIndex] = useState<number>(0);
+  const [playing, setPlaying] = useState<boolean>(false);
+  const [speed, setSpeed] = useState<0.5 | 1 | 2>(1);
+
+  // Global gridded field state + client-side cache
+  const fieldCacheRef = useRef<Map<string, GlobalFieldData>>(new Map());
+  const [fieldData, setFieldData] = useState<GlobalFieldData | null>(null);
+  const [fieldLoading, setFieldLoading] = useState<boolean>(true);
+  const [fieldError, setFieldError] = useState<string | null>(null);
+  const [windVectorField, setWindVectorField] = useState<GlobalFieldData | null>(null);
+
+  // Selected global location (defaults to New Delhi, India)
+  const [selectedLocation, setSelectedLocation] = useState<SelectedLocation>({
+    name: 'New Delhi',
+    region: 'Indo-Gangetic Plain',
+    lat: 28.58,
+    lon: 77.2,
+    synopticCityId: 'delhi',
+  });
+  const [flyToTrigger, setFlyToTrigger] = useState<{
+    lat: number;
+    lon: number;
+    zoom?: number;
+    ts: number;
+  } | null>(null);
+
+  // Calibrated 8-city India snapshot (preserved from /api/snapshot)
   const [snapshot, setSnapshot] = useState<AtlasSnapshot | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [refreshing, setRefreshing] = useState<boolean>(false);
-  const [error, setError] = useState<string | null>(null);
+  const [snapshotError, setSnapshotError] = useState<string | null>(null);
+  const [snapshotRefreshing, setSnapshotRefreshing] = useState<boolean>(false);
+  const [ensembleMetric, setEnsembleMetric] = useState<MetricKey>('temp');
+  const [ensembleDayIdx, setEnsembleDayIdx] = useState<number>(0);
+  const [calibrationCity, setCalibrationCity] = useState<CityId>('delhi');
 
-  const [selectedCity, setSelectedCity] = useState<CityId>('delhi');
-  const [metric, setMetric] = useState<MetricKey>('temp');
-  const [dayIndex, setDayIndex] = useState<number>(0);
+  // Live point forecast for ANY clicked/searched coordinate worldwide (/api/point)
+  const [pointForecast, setPointForecast] = useState<PointForecastData | null>(null);
+  const [pointLoading, setPointLoading] = useState<boolean>(true);
+  const [pointError, setPointError] = useState<string | null>(null);
 
-  const [gridOverlay, setGridOverlay] = useState<ActiveGridOverlay | null>(null);
-  const [showGridOverlay, setShowGridOverlay] = useState<boolean>(true);
+  // Global location search state
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchResults, setSearchResults] = useState<GeocodingResult[]>([]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const searchBoxRef = useRef<HTMLDivElement>(null);
 
-  const loadSnapshot = useCallback(async (force = false) => {
-    if (force) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-
+  // Sync dark/light class to <html> and persist
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') root.classList.add('dark');
+    else root.classList.remove('dark');
     try {
-      const url = force ? '/api/snapshot?refresh=1' : '/api/snapshot';
-      const res = await fetch(url);
+      localStorage.setItem('mausam-theme', theme);
+    } catch {
+      // Ignore storage failures
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mausam-lowperf', lowPerf ? '1' : '0');
+    } catch {
+      // Ignore
+    }
+    if (lowPerf && autoRotate) {
+      setAutoRotate(false);
+    }
+  }, [lowPerf, autoRotate]);
+
+  // Fetch calibrated Indian synoptic ensemble snapshot
+  const loadSnapshot = useCallback(async (force = false) => {
+    setSnapshotRefreshing(true);
+    setSnapshotError(null);
+    try {
+      const res = await fetch(force ? '/api/snapshot?refresh=1' : '/api/snapshot');
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
-        throw new Error(body.error || `Server responded with HTTP ${res.status}`);
+        throw new Error(body.error || `HTTP ${res.status}`);
       }
       const data = (await res.json()) as AtlasSnapshot;
       setSnapshot(data);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Failed to load calibrated forecast snapshot'
+      setSnapshotError(
+        err instanceof Error ? err.message : 'Unable to load calibrated ensemble'
       );
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      setSnapshotRefreshing(false);
     }
   }, []);
 
@@ -62,434 +178,805 @@ export default function App() {
     loadSnapshot(false);
   }, [loadSnapshot]);
 
-  const station = STATION_BY_ID[selectedCity];
-  const cityData = snapshot?.[selectedCity] ?? null;
-  const days = cityData?.days ?? [];
-  const safeDayIdx = Math.min(dayIndex, Math.max(0, days.length - 1));
-  const activeDay = days[safeDayIdx] ?? null;
-  const metricMeta = METRIC_BY_KEY[metric];
-  const activeEvaluation = cityData?.evaluation?.[metric] ?? null;
+  // Fetch global gridded field for active layer & timeline step (with client cache)
+  const fetchField = useCallback(
+    async (layer: WeatherLayerId, hourOffset: number): Promise<GlobalFieldData> => {
+      const key = `${layer}:${hourOffset}`;
+      const hit = fieldCacheRef.current.get(key);
+      if (hit) return hit;
 
-  const formattedUpdated = cityData?.updated
-    ? new Date(cityData.updated).toLocaleString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        hour: '2-digit',
-        minute: '2-digit',
-        timeZoneName: 'short',
+      const res = await fetch(
+        `/api/field?layer=${encodeURIComponent(layer)}&hourOffset=${hourOffset}`
+      );
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `Grid service HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as GlobalFieldData;
+      if (fieldCacheRef.current.size >= 36) {
+        const firstKey = fieldCacheRef.current.keys().next().value;
+        if (firstKey) fieldCacheRef.current.delete(firstKey);
+      }
+      fieldCacheRef.current.set(key, data);
+      return data;
+    },
+    []
+  );
+
+  const hourOffset = FORECAST_HOUR_STEPS[stepIndex] ?? 0;
+
+  useEffect(() => {
+    let cancelled = false;
+    setFieldLoading(true);
+    setFieldError(null);
+
+    fetchField(activeLayer, hourOffset)
+      .then((data) => {
+        if (cancelled) return;
+        setFieldData(data);
+        if (data.layer === 'wind') {
+          setWindVectorField(data);
+        }
       })
+      .catch((err) => {
+        if (cancelled) return;
+        setFieldData(null);
+        setFieldError(
+          err instanceof Error ? err.message : 'Global model layer unavailable'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setFieldLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeLayer, hourOffset, fetchField]);
+
+  // Lazily fetch real 10m wind vectors when particles are enabled on non-vector layers
+  useEffect(() => {
+    if (!showParticles || activeLayer === 'currents' || activeLayer === 'wind') {
+      return;
+    }
+    let cancelled = false;
+    fetchField('wind', hourOffset)
+      .then((data) => {
+        if (!cancelled) setWindVectorField(data);
+      })
+      .catch(() => {
+        // Keep previous vector field or none if upstream fails; never fabricate
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showParticles, activeLayer, hourOffset, fetchField]);
+
+  // Active vector field driving globe particles (HYCOM ocean currents when viewing currents, GFS 10m wind otherwise)
+  const activeVectorField =
+    activeLayer === 'currents'
+      ? fieldData?.layer === 'currents'
+        ? fieldData
+        : null
+      : activeLayer === 'wind'
+        ? fieldData?.layer === 'wind'
+          ? fieldData
+          : windVectorField
+        : windVectorField;
+
+  // Timeline playback loop (pauses cleanly when tab is hidden)
+  useEffect(() => {
+    if (!playing) return;
+    const intervalMs = Math.round(2400 / speed);
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      setStepIndex((prev) => (prev + 1) % FORECAST_HOUR_STEPS.length);
+    }, intervalMs);
+    return () => window.clearInterval(id);
+  }, [playing, speed]);
+
+  // Fetch live atmospheric & marine point forecast whenever selectedLocation changes
+  const loadPointForecast = useCallback(async (loc: SelectedLocation) => {
+    setPointLoading(true);
+    setPointError(null);
+    try {
+      const qs = new URLSearchParams({
+        lat: String(loc.lat),
+        lon: String(loc.lon),
+        name: loc.name,
+      });
+      const res = await fetch(`/api/point?${qs.toString()}`);
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        throw new Error(body.error || `HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as PointForecastData;
+      setPointForecast(data);
+    } catch (err) {
+      setPointForecast(null);
+      setPointError(
+        err instanceof Error ? err.message : 'Unable to load location forecast'
+      );
+    } finally {
+      setPointLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadPointForecast(selectedLocation);
+    if (selectedLocation.synopticCityId) {
+      setCalibrationCity(selectedLocation.synopticCityId);
+    }
+  }, [selectedLocation, loadPointForecast]);
+
+  // Debounced global geocoding search
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length < 2) {
+      setSearchResults([]);
+      setSearching(false);
+      return;
+    }
+    let cancelled = false;
+    setSearching(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/point?q=${encodeURIComponent(trimmed)}`);
+        if (!res.ok) throw new Error('Search failed');
+        const payload = await res.json();
+        if (!cancelled) {
+          setSearchResults(Array.isArray(payload.results) ? payload.results : []);
+        }
+      } catch {
+        if (!cancelled) setSearchResults([]);
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
+    }, 260);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery]);
+
+  // Close search dropdown on outside click
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (searchBoxRef.current && !searchBoxRef.current.contains(e.target as Node)) {
+        setSearchOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const handleSelectSearchLocation = (item: GeocodingResult) => {
+    const nearSynoptic = STATIONS.find(
+      (s) => Math.hypot(s.lat - item.lat, s.lon - item.lon) < 0.45
+    );
+    const region = [item.admin1, item.country].filter(Boolean).join(', ');
+    setSelectedLocation({
+      name: item.name,
+      region,
+      lat: item.lat,
+      lon: item.lon,
+      synopticCityId: nearSynoptic?.id,
+    });
+    setFlyToTrigger({ lat: item.lat, lon: item.lon, zoom: 5.2, ts: Date.now() });
+    setSearchOpen(false);
+    setSearchQuery('');
+    setRightOpen(true);
+  };
+
+  const handleSelectSynopticStation = (cityId: CityId) => {
+    const st = STATION_BY_ID[cityId];
+    setSelectedLocation({
+      name: st.name,
+      region: st.region,
+      lat: st.lat,
+      lon: st.lon,
+      synopticCityId: st.id,
+    });
+    setCalibrationCity(st.id);
+    setFlyToTrigger({ lat: st.lat, lon: st.lon, zoom: 4.8, ts: Date.now() });
+    setSearchOpen(false);
+    setRightOpen(true);
+  };
+
+  const handleGlobeLocationPick = (loc: SelectedLocation) => {
+    setSelectedLocation(loc);
+    setRightOpen(true);
+  };
+
+  // Resolve 7-day multi-model days (prefer calibrated India snapshot if viewing one of the 8 stations)
+  const synopticSnap = selectedLocation.synopticCityId
+    ? snapshot?.[selectedLocation.synopticCityId] ?? null
     : null;
+  const ensembleDays = synopticSnap?.days ?? pointForecast?.daily ?? [];
+  const safeEnsembleDayIdx = Math.min(
+    ensembleDayIdx,
+    Math.max(0, ensembleDays.length - 1)
+  );
+  const metricMeta = METRIC_BY_KEY[ensembleMetric];
+
+  const calibSnap = snapshot?.[calibrationCity] ?? null;
+  const calibMeta = STATION_BY_ID[calibrationCity];
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
-      {/* Top Bar — strict 3-zone contract */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-slate-200">
-        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
-          <a
-            href="#atlas"
-            className="text-base font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+    <div className="h-dvh w-full flex flex-col overflow-hidden bg-[#F1F5F9] dark:bg-[#070D19] text-[#0F172A] dark:text-[#F8FAFC]">
+      {/* Compact Top Navigation Bar */}
+      <header className="h-12 shrink-0 bg-white dark:bg-[#0F172A] border-b border-slate-200 dark:border-[#243449] px-3 flex items-center justify-between gap-3 z-40">
+        {/* Left: Sidebar Toggle & Brand */}
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setLeftOpen((v) => !v)}
+            aria-label="Toggle weather layers sidebar"
+            aria-pressed={leftOpen}
+            className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+              leftOpen
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-700 dark:text-[#22D3EE]'
+                : 'border-slate-200 dark:border-[#243449] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+            }`}
           >
-            Mausam Atlas
-          </a>
+            <Layers className="w-4 h-4" />
+          </button>
 
-          <nav
-            aria-label="Primary sections"
-            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600"
+          <button
+            type="button"
+            onClick={() =>
+              setFlyToTrigger({ lat: 21.5, lon: 79.0, zoom: 3.4, ts: Date.now() })
+            }
+            className="flex items-center gap-2 text-sm font-bold tracking-tight text-slate-900 dark:text-[#F8FAFC] whitespace-nowrap cursor-pointer"
           >
-            <a
-              href="#atlas"
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-            >
-              Atlas
-            </a>
-            <a
-              href="#forecast"
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-            >
-              7-Day Forecast
-            </a>
-            <a
-              href="#calibration"
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-            >
-              Calibration
-            </a>
-            <a
-              href="#grid-relay"
-              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0"
-            >
-              Grid Relay
-            </a>
-          </nav>
-
-          <div className="shrink-0">
-            <button
-              type="button"
-              onClick={() => loadSnapshot(true)}
-              disabled={refreshing || loading}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-white bg-slate-900 hover:bg-slate-800 disabled:opacity-60 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`}
-              />
-              {refreshing ? 'Refreshing...' : 'Refresh Data'}
-            </button>
-          </div>
-        </div>
-      </header>
-
-      <main className="flex-1 max-w-[1400px] w-full mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Workspace Toolbar: Variable Selector + Day Selector + Metadata */}
-        <div
-          id="atlas"
-          className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4 pb-2 border-b border-slate-200"
-        >
-          <div className="space-y-1">
-            <h1 className="text-xl sm:text-2xl font-semibold tracking-tight text-slate-900 [text-wrap:balance]">
-              Indian Synoptic Ensemble Forecast
-            </h1>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-              <span>GFS · ECMWF IFS · DWD ICON</span>
-              <span aria-hidden="true">/</span>
-              <span>ERA5 24h-lead simplex calibration</span>
-              {formattedUpdated && (
-                <>
-                  <span aria-hidden="true">/</span>
-                  <span className="font-mono tabular-nums">
-                    Updated {formattedUpdated}
-                  </span>
-                </>
-              )}
-            </div>
-          </div>
-
-          {/* Interactive Variable Segmented Control */}
-          <div className="flex flex-wrap items-center gap-3">
-            <div
-              role="group"
-              aria-label="Forecast variable"
-              className="inline-flex items-center gap-1 p-1 bg-slate-200/70 rounded-md"
-            >
-              {METRICS.map((m) => (
-                <button
-                  key={m.key}
-                  type="button"
-                  onClick={() => setMetric(m.key)}
-                  className={`px-3 py-1.5 text-xs font-medium rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                    metric === m.key
-                      ? 'bg-white text-slate-900 shadow-2xs'
-                      : 'text-slate-600 hover:text-slate-900'
-                  }`}
-                >
-                  {m.shortLabel}
-                </button>
-              ))}
-            </div>
-          </div>
+            <Globe className="w-4 h-4 text-cyan-600 dark:text-[#22D3EE] shrink-0" />
+            <span>Mausam Atlas</span>
+          </button>
         </div>
 
-        {/* Error state */}
-        {error && (
-          <div
-            role="alert"
-            className="bg-rose-50 border border-rose-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4"
-          >
-            <div className="text-sm text-rose-900">
-              <span className="font-semibold">Unable to fetch live ensemble:</span>{' '}
-              {error}
-            </div>
-            <button
-              type="button"
-              onClick={() => loadSnapshot(true)}
-              className="px-3 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded-md cursor-pointer"
-            >
-              Retry Fetch
-            </button>
-          </div>
-        )}
-
-        {/* Asymmetric Split Console: Left India Atlas Stage | Right City Telemetry & 7-Day Curve */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-          {/* Left Column: India Relief Atlas + Station Strip */}
-          <div className="lg:col-span-5 space-y-4">
-            <IndiaAtlasMap
-              snapshot={snapshot}
-              selectedCity={selectedCity}
-              onSelectCity={setSelectedCity}
-              metric={metric}
-              dayIndex={safeDayIdx}
-              gridOverlay={gridOverlay}
-              showGridOverlay={showGridOverlay}
-              onToggleGridOverlay={() => setShowGridOverlay((v) => !v)}
+        {/* Center: Global Location Search */}
+        <div ref={searchBoxRef} className="relative flex-1 max-w-md min-w-[140px]">
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-slate-400 dark:text-[#94A3B8] absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onFocus={() => setSearchOpen(true)}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setSearchOpen(true);
+              }}
+              placeholder="Search any city or ocean coordinates..."
+              aria-label="Search global locations"
+              className="w-full h-8 pl-8 pr-7 text-xs bg-slate-100 dark:bg-[#070D19] border border-slate-200 dark:border-[#243449] rounded-md text-slate-900 dark:text-[#F8FAFC] placeholder:text-slate-400 dark:placeholder:text-[#94A3B8] focus:outline-none focus:border-cyan-500 dark:focus:border-[#22D3EE]"
             />
-
-            {/* Compact 8-City Quick Selector */}
-            <div className="bg-white border border-slate-200 rounded-lg p-4">
-              <div className="flex items-center justify-between mb-3">
-                <h3 className="text-xs font-semibold text-slate-700">
-                  Synoptic Stations
-                </h3>
-                <span className="text-[11px] font-mono text-slate-500">
-                  {activeDay ? formatShortDate(activeDay.date) : 'Loading...'}
-                </span>
-              </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-1.5">
-                {STATIONS.map((st) => {
-                  const isActive = st.id === selectedCity;
-                  const val = snapshot?.[st.id]?.days?.[safeDayIdx]?.[metric];
-                  return (
-                    <button
-                      key={st.id}
-                      type="button"
-                      onClick={() => setSelectedCity(st.id)}
-                      className={`flex items-center justify-between px-3 py-2 rounded-md text-xs border transition-colors cursor-pointer ${
-                        isActive
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <span className="font-medium truncate">{st.name}</span>
-                      <span
-                        className={`font-mono tabular-nums font-semibold ml-2 shrink-0 ${
-                          isActive ? 'text-cyan-300' : 'text-slate-900'
-                        }`}
-                      >
-                        {val !== null && val !== undefined
-                          ? `${val.toFixed(1)}`
-                          : '—'}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchQuery('');
+                  setSearchResults([]);
+                }}
+                aria-label="Clear search"
+                className="absolute right-2 text-slate-400 hover:text-slate-600 dark:hover:text-[#F8FAFC] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
-          {/* Right Column: Selected City Ensemble Summary + 7-Day Chart + Daily Table */}
-          <div id="forecast" className="lg:col-span-7 space-y-6">
-            {/* Selected Station Summary & Active Day Metrics */}
-            <div className="bg-white border border-slate-200 rounded-lg p-5 space-y-5">
-              <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
-                <div>
-                  <h2 className="text-lg font-semibold text-slate-900">
-                    {station.name}
-                  </h2>
-                  <div className="text-xs text-slate-500 mt-0.5 flex flex-wrap items-center gap-2">
-                    <span>{station.region}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      {station.lat.toFixed(2)}°N, {station.lon.toFixed(2)}°E
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono tabular-nums">
-                      Elev {station.elevationM} m
-                    </span>
-                  </div>
-                </div>
-
-                {/* Day Selector Strip */}
-                {days.length > 0 && (
-                  <div
-                    role="group"
-                    aria-label="Forecast day"
-                    className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-md border border-slate-200 overflow-x-auto max-w-full"
-                  >
-                    {days.map((d, i) => (
+          {searchOpen && (
+            <div className="absolute left-0 right-0 top-9 bg-white dark:bg-[#0F172A] border border-slate-200 dark:border-[#243449] rounded-lg shadow-xl overflow-hidden z-50">
+              {searchQuery.trim().length >= 2 ? (
+                <div className="max-h-72 overflow-y-auto atlas-scroll">
+                  {searching ? (
+                    <div className="px-3 py-3 text-xs text-slate-500 dark:text-[#94A3B8]">
+                      Searching global places...
+                    </div>
+                  ) : searchResults.length > 0 ? (
+                    searchResults.map((item) => (
                       <button
-                        key={d.date}
+                        key={item.id}
                         type="button"
-                        onClick={() => setDayIndex(i)}
-                        className={`px-2.5 py-1 text-xs font-mono tabular-nums rounded-sm transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          safeDayIdx === i
-                            ? 'bg-white text-slate-900 font-semibold shadow-2xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
+                        onClick={() => handleSelectSearchLocation(item)}
+                        className="w-full text-left px-3 py-2 hover:bg-slate-100 dark:hover:bg-[#111E30] flex items-center justify-between gap-2 border-b border-slate-100 dark:border-[#243449]/60 last:border-b-0 cursor-pointer"
                       >
-                        D+{i}
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-900 dark:text-[#F8FAFC] truncate">
+                            {item.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-[#94A3B8] truncate">
+                            {[item.admin1, item.country].filter(Boolean).join(', ')}
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-[#94A3B8] shrink-0">
+                          {item.lat.toFixed(2)}°, {item.lon.toFixed(2)}°
+                        </span>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="px-3 py-3 text-xs text-slate-500 dark:text-[#94A3B8]">
+                      No matching locations found.
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-2.5 space-y-2">
+                  <div className="text-[10px] font-semibold text-slate-500 dark:text-[#94A3B8] px-1">
+                    India Calibrated Synoptic Stations
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    {STATIONS.map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => handleSelectSynopticStation(st.id)}
+                        className="text-left px-2 py-1.5 rounded-sm text-xs text-slate-700 dark:text-[#F8FAFC] hover:bg-slate-100 dark:hover:bg-[#111E30] flex items-center justify-between cursor-pointer"
+                      >
+                        <span className="truncate">{st.name}</span>
+                        <span className="text-[10px] font-mono text-cyan-700 dark:text-[#22D3EE]">
+                          {snapshot?.[st.id]?.days?.[0]?.temp !== null &&
+                          snapshot?.[st.id]?.days?.[0]?.temp !== undefined
+                            ? `${snapshot[st.id].days[0].temp!.toFixed(0)}°`
+                            : '—'}
+                        </span>
                       </button>
                     ))}
                   </div>
-                )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Right: Projection Toggle, Low-Perf Mode, Theme Toggle, Right Panel Toggle */}
+        <div className="flex items-center gap-1.5 shrink-0">
+          {/* 3D Globe / 2D Mercator Switch */}
+          <div
+            role="group"
+            aria-label="Map projection"
+            className="hidden sm:inline-flex items-center p-0.5 bg-slate-100 dark:bg-[#070D19] border border-slate-200 dark:border-[#243449] rounded-md"
+          >
+            <button
+              type="button"
+              onClick={() => setProjection('globe')}
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-xs transition-colors whitespace-nowrap cursor-pointer ${
+                projection === 'globe'
+                  ? 'bg-white dark:bg-[#111E30] text-cyan-700 dark:text-[#22D3EE] shadow-2xs'
+                  : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+              }`}
+            >
+              <Globe className="w-3 h-3" />
+              3D Globe
+            </button>
+            <button
+              type="button"
+              onClick={() => setProjection('mercator')}
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-xs transition-colors whitespace-nowrap cursor-pointer ${
+                projection === 'mercator'
+                  ? 'bg-white dark:bg-[#111E30] text-cyan-700 dark:text-[#22D3EE] shadow-2xs'
+                  : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+              }`}
+            >
+              <MapIcon className="w-3 h-3" />
+              2D Map
+            </button>
+          </div>
+
+          {/* Mobile compact 2D/3D toggle */}
+          <button
+            type="button"
+            onClick={() =>
+              setProjection((p) => (p === 'globe' ? 'mercator' : 'globe'))
+            }
+            aria-label="Toggle 3D Globe or 2D Map"
+            className="sm:hidden h-8 px-2 rounded-md border border-slate-200 dark:border-[#243449] text-[11px] font-mono text-cyan-700 dark:text-[#22D3EE] cursor-pointer"
+          >
+            {projection === 'globe' ? '3D' : '2D'}
+          </button>
+
+          {/* Low-Performance Mode Toggle */}
+          <button
+            type="button"
+            onClick={() => setLowPerf((v) => !v)}
+            aria-pressed={lowPerf}
+            title="Low-performance mode (reduces particles & raster resolution for 8 GB RAM / integrated graphics)"
+            className={`hidden md:inline-flex items-center gap-1 h-8 px-2 rounded-md border text-[11px] font-medium transition-colors whitespace-nowrap cursor-pointer ${
+              lowPerf
+                ? 'bg-teal-500/15 border-teal-500/40 text-teal-700 dark:text-[#14B8A6]'
+                : 'border-slate-200 dark:border-[#243449] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+            }`}
+          >
+            <Cpu className="w-3.5 h-3.5" />
+            <span>{lowPerf ? 'Lite On' : 'Lite'}</span>
+          </button>
+
+          {/* Dark / Light Theme Toggle */}
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+            className="w-8 h-8 rounded-md border border-slate-200 dark:border-[#243449] flex items-center justify-center text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer"
+          >
+            {theme === 'dark' ? (
+              <Sun className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+
+          {/* Right Panel Toggle */}
+          <button
+            type="button"
+            onClick={() => setRightOpen((v) => !v)}
+            aria-label="Toggle forecast analytics panel"
+            aria-pressed={rightOpen}
+            className={`w-8 h-8 rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+              rightOpen
+                ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-700 dark:text-[#22D3EE]'
+                : 'border-slate-200 dark:border-[#243449] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+            }`}
+          >
+            {rightOpen ? (
+              <PanelRightClose className="w-4 h-4" />
+            ) : (
+              <PanelRightOpen className="w-4 h-4" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Intelligence Cockpit Body */}
+      <div className="flex-1 flex min-h-0 relative overflow-hidden">
+        {/* Left Collapsible Weather Layers Sidebar */}
+        <LayerSidebar
+          open={leftOpen}
+          onClose={() => setLeftOpen(false)}
+          activeLayer={activeLayer}
+          onSelectLayer={(id) => {
+            setActiveLayer(id);
+            if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+              setLeftOpen(false);
+            }
+          }}
+          opacity={opacity}
+          onChangeOpacity={setOpacity}
+          showParticles={showParticles}
+          onToggleParticles={() => setShowParticles((v) => !v)}
+          showGraticule={showGraticule}
+          onToggleGraticule={() => setShowGraticule((v) => !v)}
+          showBordersLabels={showBordersLabels}
+          onToggleBordersLabels={() => setShowBordersLabels((v) => !v)}
+        />
+
+        {/* Central Interactive 3D Globe / 2D Map + Bottom Forecast Timeline */}
+        <main className="flex-1 flex flex-col min-w-0 min-h-0 relative">
+          <GlobeViewport
+            projection={projection}
+            theme={theme}
+            activeLayer={activeLayer}
+            fieldData={fieldData}
+            fieldLoading={fieldLoading}
+            fieldError={fieldError}
+            vectorField={activeVectorField}
+            opacity={opacity}
+            showParticles={showParticles}
+            showGraticule={showGraticule}
+            showBordersLabels={showBordersLabels}
+            autoRotate={autoRotate}
+            onToggleAutoRotate={() => setAutoRotate((v) => !v)}
+            lowPerf={lowPerf}
+            selectedLocation={selectedLocation}
+            onSelectLocation={handleGlobeLocationPick}
+            snapshot={snapshot}
+            flyToTrigger={flyToTrigger}
+          />
+
+          <TimelineBar
+            stepIndex={stepIndex}
+            onSelectStep={(idx) => {
+              setPlaying(false);
+              setStepIndex(idx);
+            }}
+            playing={playing}
+            onTogglePlay={() => setPlaying((p) => !p)}
+            speed={speed}
+            onCycleSpeed={() =>
+              setSpeed((s) => SPEEDS[(SPEEDS.indexOf(s) + 1) % SPEEDS.length])
+            }
+            validTimeIso={fieldData?.validTime ?? null}
+            loading={fieldLoading}
+          />
+        </main>
+
+        {/* Right Collapsible Forecast, Calibration & Grid Relay Panel */}
+        {rightOpen && (
+          <aside
+            aria-label="Forecast analytics and scientific telemetry"
+            className="fixed lg:relative inset-y-12 right-0 z-30 w-full sm:w-[395px] xl:w-[430px] shrink-0 bg-white dark:bg-[#0F172A] border-l border-slate-200 dark:border-[#243449] flex flex-col overflow-hidden shadow-xl lg:shadow-none"
+          >
+            {/* Location Summary Header */}
+            <div className="px-4 py-3 border-b border-slate-200 dark:border-[#243449] space-y-2 shrink-0">
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <MapPin className="w-3.5 h-3.5 text-cyan-600 dark:text-[#22D3EE] shrink-0" />
+                    <h1 className="text-sm font-semibold text-slate-900 dark:text-[#F8FAFC] truncate">
+                      {selectedLocation.name}
+                    </h1>
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 dark:text-[#94A3B8] flex flex-wrap items-center gap-x-1.5">
+                    {selectedLocation.region && (
+                      <>
+                        <span className="truncate max-w-[160px]">
+                          {selectedLocation.region}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                      </>
+                    )}
+                    <span className="font-mono tabular-nums">
+                      {Math.abs(selectedLocation.lat).toFixed(2)}°
+                      {selectedLocation.lat >= 0 ? 'N' : 'S'},{' '}
+                      {Math.abs(selectedLocation.lon).toFixed(2)}°
+                      {selectedLocation.lon >= 0 ? 'E' : 'W'}
+                    </span>
+                    {pointForecast?.elevationM !== null &&
+                      pointForecast?.elevationM !== undefined && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono tabular-nums">
+                            {pointForecast.elevationM} m
+                          </span>
+                        </>
+                      )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadPointForecast(selectedLocation);
+                      loadSnapshot(true);
+                    }}
+                    disabled={pointLoading || snapshotRefreshing}
+                    title="Refresh live weather data"
+                    aria-label="Refresh live weather data"
+                    className="w-7 h-7 rounded-md border border-slate-200 dark:border-[#243449] flex items-center justify-center text-slate-600 dark:text-[#94A3B8] hover:text-cyan-700 dark:hover:text-[#22D3EE] cursor-pointer"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${
+                        pointLoading || snapshotRefreshing ? 'animate-spin' : ''
+                      }`}
+                    />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightOpen(false)}
+                    aria-label="Close forecast panel"
+                    className="w-7 h-7 rounded-md border border-slate-200 dark:border-[#243449] flex items-center justify-center text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
 
-              {loading && !snapshot ? (
-                <div className="py-16 text-center space-y-2">
-                  <div className="inline-block w-5 h-5 border-2 border-blue-700 border-t-transparent rounded-full animate-spin" />
-                  <p className="text-sm text-slate-600">
-                    Fetching 7-day multi-model forecasts &amp; fitting ERA5 ensemble weights...
-                  </p>
-                </div>
-              ) : activeDay ? (
+              {/* Tab Navigation */}
+              <div className="grid grid-cols-4 gap-1 p-1 bg-slate-100 dark:bg-[#070D19] rounded-md border border-slate-200 dark:border-[#243449]">
+                {[
+                  { id: 'analytics', label: 'Analytics' },
+                  { id: 'ensemble', label: 'Ensemble' },
+                  { id: 'calibration', label: 'ERA5 Calib.' },
+                  { id: 'relay', label: 'Grid Relay' },
+                ].map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setRightTab(tab.id as RightTab)}
+                    className={`py-1.5 px-1 text-[11px] font-medium rounded-xs transition-colors whitespace-nowrap cursor-pointer ${
+                      rightTab === tab.id
+                        ? 'bg-white dark:bg-[#111E30] text-cyan-700 dark:text-[#22D3EE] shadow-2xs'
+                        : 'text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Scrollable Panel Content */}
+            <div className="flex-1 overflow-y-auto atlas-scroll p-4 space-y-4">
+              {rightTab === 'analytics' && (
                 <>
-                  {/* 4 KPI Strip for the Selected Day */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                    {METRICS.map((m) => {
-                      const val = activeDay[m.key];
-                      const isCurrent = m.key === metric;
-                      return (
+                  {pointError && (
+                    <div
+                      role="alert"
+                      className="p-3 text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-md"
+                    >
+                      Live location forecast unavailable: {pointError}
+                    </div>
+                  )}
+                  {pointLoading && !pointForecast ? (
+                    <div className="py-16 text-center space-y-2">
+                      <div className="inline-block w-5 h-5 border-2 border-cyan-500 border-t-transparent rounded-full animate-spin" />
+                      <p className="text-xs text-slate-500 dark:text-[#94A3B8]">
+                        Fetching atmospheric &amp; marine telemetry...
+                      </p>
+                    </div>
+                  ) : pointForecast ? (
+                    <HourlyAnalyticsCharts point={pointForecast} />
+                  ) : null}
+                </>
+              )}
+
+              {rightTab === 'ensemble' && (
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-xs font-semibold text-slate-900 dark:text-[#F8FAFC]">
+                        7-Day Multi-Model Ensemble
+                      </h3>
+                      <p className="text-[11px] text-slate-500 dark:text-[#94A3B8]">
+                        {synopticSnap
+                          ? `${synopticSnap.method} · ERA5-weighted`
+                          : 'ECMWF IFS · NOAA GFS · DWD ICON'}
+                      </p>
+                    </div>
+                    <div className="inline-flex items-center gap-0.5 p-0.5 bg-slate-100 dark:bg-[#070D19] rounded-md border border-slate-200 dark:border-[#243449]">
+                      {METRICS.map((m) => (
                         <button
                           key={m.key}
                           type="button"
-                          onClick={() => setMetric(m.key)}
-                          className={`text-left p-3.5 rounded-md border transition-colors cursor-pointer ${
-                            isCurrent
-                              ? 'bg-blue-50/70 border-blue-300'
-                              : 'bg-slate-50 border-slate-200 hover:bg-slate-100/80'
+                          onClick={() => setEnsembleMetric(m.key)}
+                          className={`px-2 py-1 text-[10px] font-medium rounded-xs cursor-pointer whitespace-nowrap ${
+                            ensembleMetric === m.key
+                              ? 'bg-white dark:bg-[#111E30] text-cyan-700 dark:text-[#22D3EE]'
+                              : 'text-slate-600 dark:text-[#94A3B8]'
                           }`}
                         >
-                          <div className="text-[11px] font-medium text-slate-500">
-                            {m.shortLabel}
-                          </div>
-                          <div className="mt-1 flex items-baseline">
-                            <span className="text-2xl font-mono font-semibold tabular-nums text-slate-900">
-                              {val !== null ? val.toFixed(1) : '—'}
-                            </span>
-                            <span className="text-xs font-mono text-slate-500 ml-1">
-                              {m.unit}
-                            </span>
-                          </div>
+                          {m.shortLabel.replace('Max ', '').replace('Min ', 'Low')}
                         </button>
-                      );
-                    })}
+                      ))}
+                    </div>
                   </div>
 
-                  {/* 7-Day Multi-Model SVG Chart */}
-                  <div className="pt-2">
+                  {snapshotError && (
+                    <div className="p-2.5 text-xs text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-md">
+                      Synoptic ensemble warning: {snapshotError}
+                    </div>
+                  )}
+
+                  <div className="bg-slate-50 dark:bg-[#111E30] border border-slate-200 dark:border-[#243449] rounded-lg p-3">
                     <ForecastChart
-                      days={days}
-                      metric={metric}
-                      selectedDayIndex={safeDayIdx}
-                      onSelectDay={setDayIndex}
+                      days={ensembleDays}
+                      metric={ensembleMetric}
+                      selectedDayIndex={safeEnsembleDayIdx}
+                      onSelectDay={setEnsembleDayIdx}
                     />
                   </div>
-                </>
-              ) : null}
-            </div>
 
-            {/* 7-Day Tabular Multi-Model Matrix */}
-            {days.length > 0 && (
-              <div className="bg-white border border-slate-200 rounded-lg overflow-hidden">
-                <div className="flex flex-wrap items-baseline justify-between gap-2 px-5 py-3.5 border-b border-slate-200">
-                  <h3 className="text-sm font-semibold text-slate-900">
-                    7-Day Model Breakdown — {metricMeta.label} ({metricMeta.unit})
-                  </h3>
-                  <span className="text-xs text-slate-500">
-                    Click a row to inspect that forecast day on the atlas
-                  </span>
-                </div>
-
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold text-slate-600">
-                        <th className="py-2.5 px-4">Date (IST)</th>
-                        <th className="py-2.5 px-4 text-right text-blue-800">
-                          Calibrated Blend
-                        </th>
-                        {MODELS.map((m) => (
-                          <th key={m} className="py-2.5 px-4 text-right">
-                            {m}
-                          </th>
-                        ))}
-                        <th className="py-2.5 px-4 text-right">Spread</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100 text-xs font-mono tabular-nums">
-                      {days.map((d, idx) => {
-                        const modelVals = MODELS.map((m) => d.models[m]?.[metric]).filter(
-                          (v): v is number => v !== null && v !== undefined
-                        );
-                        const spread =
-                          modelVals.length >= 2
-                            ? Math.max(...modelVals) - Math.min(...modelVals)
-                            : null;
-                        const isSelected = idx === safeDayIdx;
-
-                        return (
-                          <tr
-                            key={d.date}
-                            onClick={() => setDayIndex(idx)}
-                            className={`cursor-pointer transition-colors ${
-                              isSelected
-                                ? 'bg-blue-50/70 font-medium'
-                                : 'hover:bg-slate-50'
-                            }`}
-                          >
-                            <td className="py-2.5 px-4 font-sans text-slate-800 whitespace-nowrap">
-                              {formatShortDate(d.date)}
-                            </td>
-                            <td className="py-2.5 px-4 text-right font-semibold text-blue-800">
-                              {d[metric] !== null ? d[metric]!.toFixed(1) : '—'}
-                            </td>
-                            {MODELS.map((m) => {
-                              const mv = d.models[m]?.[metric];
-                              return (
+                  {ensembleDays.length > 0 && (
+                    <div className="bg-slate-50 dark:bg-[#111E30] border border-slate-200 dark:border-[#243449] rounded-lg overflow-hidden">
+                      <table className="w-full text-left border-collapse">
+                        <thead>
+                          <tr className="border-b border-slate-200 dark:border-[#243449] text-[10px] font-semibold text-slate-500 dark:text-[#94A3B8]">
+                            <th className="py-2 px-2.5">Date</th>
+                            <th className="py-2 px-2 text-right text-cyan-700 dark:text-[#22D3EE]">
+                              Blend
+                            </th>
+                            {MODELS.map((m) => (
+                              <th key={m} className="py-2 px-2 text-right">
+                                {m}
+                              </th>
+                            ))}
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-200/70 dark:divide-[#243449]/70 text-[11px] font-mono tabular-nums">
+                          {ensembleDays.map((d, idx) => (
+                            <tr
+                              key={d.date}
+                              onClick={() => setEnsembleDayIdx(idx)}
+                              className={`cursor-pointer transition-colors ${
+                                idx === safeEnsembleDayIdx
+                                  ? 'bg-cyan-500/10'
+                                  : 'hover:bg-slate-100/70 dark:hover:bg-[#0F172A]/60'
+                              }`}
+                            >
+                              <td className="py-2 px-2.5 font-sans text-slate-800 dark:text-[#F8FAFC] whitespace-nowrap">
+                                {formatShortDate(d.date)}
+                              </td>
+                              <td className="py-2 px-2 text-right font-semibold text-cyan-700 dark:text-[#22D3EE]">
+                                {d[ensembleMetric] !== null
+                                  ? `${d[ensembleMetric]!.toFixed(1)}`
+                                  : '—'}
+                              </td>
+                              {MODELS.map((m) => (
                                 <td
                                   key={m}
-                                  className="py-2.5 px-4 text-right text-slate-700"
+                                  className="py-2 px-2 text-right text-slate-600 dark:text-[#94A3B8]"
                                 >
-                                  {mv !== null && mv !== undefined
-                                    ? mv.toFixed(1)
+                                  {d.models[m]?.[ensembleMetric] !== null &&
+                                  d.models[m]?.[ensembleMetric] !== undefined
+                                    ? d.models[m][ensembleMetric]!.toFixed(1)
                                     : '—'}
                                 </td>
-                              );
-                            })}
-                            <td className="py-2.5 px-4 text-right text-slate-500">
-                              {spread !== null ? `±${(spread / 2).toFixed(1)}` : '—'}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
+                              ))}
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                      <div className="px-2.5 py-1.5 text-[10px] font-mono text-slate-500 dark:text-[#94A3B8] border-t border-slate-200 dark:border-[#243449]">
+                        Units: {metricMeta.unit} · Click a row to inspect spread
+                      </div>
+                    </div>
+                  )}
                 </div>
+              )}
 
-                {/* Weight footnote */}
-                {activeEvaluation && (
-                  <div className="px-5 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] font-mono text-slate-500">
-                    <span>Active weights:</span>
-                    {MODELS.map((m) => (
-                      <span key={m} style={{ color: MODEL_STYLES[m].color }}>
-                        {m} {(activeEvaluation.weights[m] * 100).toFixed(0)}%
+              {rightTab === 'calibration' && (
+                <div className="space-y-3">
+                  {/* Synoptic City Selector for ERA5 Calibration */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-medium text-slate-700 dark:text-[#F8FAFC]">
+                        India Synoptic Calibration Node
                       </span>
-                    ))}
+                      <span className="font-mono text-[10px] text-slate-500 dark:text-[#94A3B8]">
+                        8 ERA5 Stations
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-4 gap-1">
+                      {STATIONS.map((st) => (
+                        <button
+                          key={st.id}
+                          type="button"
+                          onClick={() => handleSelectSynopticStation(st.id)}
+                          className={`px-1.5 py-1.5 rounded-sm text-[10px] font-medium border truncate transition-colors cursor-pointer ${
+                            calibrationCity === st.id
+                              ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-800 dark:text-[#22D3EE]'
+                              : 'bg-slate-50 dark:bg-[#111E30] border-slate-200 dark:border-[#243449] text-slate-600 dark:text-[#94A3B8] hover:text-slate-900 dark:hover:text-[#F8FAFC]'
+                          }`}
+                        >
+                          {st.name.replace('New ', '')}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-1 pt-1">
+                      {METRICS.map((m) => (
+                        <button
+                          key={m.key}
+                          type="button"
+                          onClick={() => setEnsembleMetric(m.key)}
+                          className={`py-1 px-1.5 rounded-sm text-[10px] font-mono border cursor-pointer ${
+                            ensembleMetric === m.key
+                              ? 'bg-teal-500/15 border-teal-500/40 text-teal-800 dark:text-[#14B8A6]'
+                              : 'bg-slate-50 dark:bg-[#111E30] border-slate-200 dark:border-[#243449] text-slate-600 dark:text-[#94A3B8]'
+                          }`}
+                        >
+                          {m.shortLabel}
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                )}
-              </div>
-            )}
-          </div>
-        </div>
 
-        {/* Full-Width Section: ERA5 Calibration & Skill Verification */}
-        <CalibrationPanel
-          cityName={station.name}
-          metric={metric}
-          method={cityData?.method ?? 'Calibrated blend'}
-          evaluation={activeEvaluation}
-        />
+                  <CalibrationPanel
+                    cityName={calibMeta.name}
+                    metric={ensembleMetric}
+                    method={calibSnap?.method ?? 'Calibrated blend'}
+                    evaluation={calibSnap?.evaluation?.[ensembleMetric] ?? null}
+                  />
+                </div>
+              )}
 
-        {/* Full-Width Section: Same-Origin UCAR / HYCOM NetCDF Grid Relay */}
-        <GridRelayPanel
-          onGridLoaded={(overlay) => {
-            setGridOverlay(overlay);
-            setShowGridOverlay(true);
-          }}
-          showOnMap={showGridOverlay}
-          onToggleShowOnMap={() => setShowGridOverlay((v) => !v)}
-          hasOverlay={gridOverlay !== null}
-        />
-      </main>
-
-      <footer className="border-t border-slate-200 bg-white mt-8">
-        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 py-4 flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
-          <span>
-            Mausam Atlas · Open-Meteo Global Ensembles (GFS · ECMWF IFS · ICON) &amp; ERA5 Reanalysis
-          </span>
-          <span className="font-mono">
-            Grid endpoints: /api/grids/gfs25 · /api/grids/gfs50 · /api/grids/hycom
-          </span>
-        </div>
-      </footer>
+              {rightTab === 'relay' && <GridRelayPanel />}
+            </div>
+          </aside>
+        )}
+      </div>
     </div>
   );
 }

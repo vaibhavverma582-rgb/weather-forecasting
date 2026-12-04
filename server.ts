@@ -4,6 +4,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { getSnapshot } from './api/_lib/ensemble.js';
 import { applyApiCorsHeaders, fetchGridSubset } from './api/_lib/gridRelay.js';
+import fieldHandler from './api/field.ts';
+import pointHandler from './api/point.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -57,6 +59,16 @@ async function startServer() {
 
   app.get('/api/snapshot', handleSnapshot);
   app.get('/snapshot.json', handleSnapshot);
+
+  // Global gridded atmospheric & oceanographic layers (/api/field)
+  app.get('/api/field', (req: Request, res: Response) => {
+    void fieldHandler(req as never, res);
+  });
+
+  // Global point forecast & geocoding search (/api/point)
+  app.get('/api/point', (req: Request, res: Response) => {
+    void pointHandler(req as never, res);
+  });
 
   // Same-origin UCAR GFS & HYCOM NetCDF grid relay (both /api/grids/:dataset and /grids/:dataset)
   const handleGridRelay = async (req: Request, res: Response) => {
