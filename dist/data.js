@@ -1,3 +1,14 @@
+// Open-Meteo timestamps already use Asia/Kolkata wall time.
+function atlasClock(stamp) {
+  const hour = Number(stamp.slice(11, 13));
+  return stamp.slice(11, 16) + (hour < 12 ? " AM" : " PM");
+}
+function atlasLocalStamp(stamp) {
+  return stamp.slice(0, 10) + " " + atlasClock(stamp);
+}
+function atlasInstantStamp(date) {
+  return atlasLocalStamp(new Date(date.getTime() + 19800000).toISOString());
+}
 /* Daily point forecasts. The city-specific calibration is built by build_snapshot.py. */
 (() => {
   "use strict";
@@ -177,6 +188,7 @@
         day[metric] = blend(models, metric, evaluation[metric]?.weights);
       }
       if (date === today && imd !== null) {
+        day.blendTemp = day.temp;
         day.temp = imd;
         models.IMD = {temp: imd, wind: null, rain: null};
       }

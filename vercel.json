@@ -2,5 +2,19 @@
   "framework": null,
   "buildCommand": "",
   "installCommand": "",
-  "outputDirectory": "dist"
+  "outputDirectory": "dist",
+  "rewrites": [
+    {
+      "source": "/grids/gfs25",
+      "destination": "https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/GFS/Global_0p25deg/Best"
+    },
+    {
+      "source": "/grids/gfs50",
+      "destination": "https://thredds.ucar.edu/thredds/ncss/grid/grib/NCEP/GFS/Global_0p5deg/Best"
+    },
+    {
+      "source": "/grids/hycom",
+      "destination": "https://ncss.hycom.org/thredds/ncss/grid/FMRC_ESPC-D-V02_ice/FMRC_ESPC-D-V02_ice_best.ncd"
+    }
+  ]
 }

@@ -74,7 +74,7 @@
           return String(f.properties?.iscurrent).toLowerCase() === 'true' &&
             lon >= 40 && lon <= 105 && lat >= 0 && lat <= 32;
         });
-        const stamp = now.toLocaleString('en-IN',{timeZone:'Asia/Kolkata'});
+        const stamp = atlasInstantStamp(now);
         status.textContent = (current.length ? 'Current systems in the feed: '+current.length : 'GDACS lists no current cyclone centres in this region.')+' · Checked '+stamp+' IST';
         for (const f of current) {
           const p = f.properties, line = document.createElement('p'), link = document.createElement('a');

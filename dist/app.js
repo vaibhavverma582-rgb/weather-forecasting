@@ -1,202 +1,210 @@
 "use strict";
-const el = id => document.getElementById(id);
-const cities = AtlasData.cities;
-const forecasts = new Map();
-const fields = {
-  temp: ["Maximum temperature", "°C"],
-  low: ["Minimum temperature", "°C"],
-  rain: ["Daily precipitation", "mm"],
-  wind: ["Maximum wind", "km/h"]
-};
-let selected = 0, metric = "temp", day = 0, loading = false, message = "";
-function available(i) { return forecasts.get(cities[i].id); }
-function format(v) { return Number.isFinite(v) ? v.toFixed(1) : "—"; }
-function dateLabel(s, long = false) {
-  return new Date(s + "T12:00:00+05:30").toLocaleDateString("en-IN", {
-    weekday: long ? "long" : "short", month: "short", day: "numeric", timeZone: "Asia/Kolkata"
-  });
+const el=id=>document.getElementById(id);
+const cities=AtlasData.cities;
+const istNow=()=>new Date(Date.now()+19800000).toISOString().slice(0,13)+":00";
+const dayOffset=(day,n)=>new Date(Date.parse(day+"T12:00Z")+n*86400000).toISOString().slice(0,10);
+const labelDate=day=>day===istNow().slice(0,10)?"Today":new Date(day+"T12:00Z").toLocaleDateString("en-IN",{weekday:"short",day:"numeric",month:"short",timeZone:"Asia/Kolkata"});
+const units={temp:"°C",low:"°C",rain:"mm",wind:"km/h"};
+const metricNames={temp:"Maximum temperature",low:"Minimum temperature",rain:"Precipitation",wind:"Maximum wind"};
+const format=(v,u)=>Number.isFinite(v)?Number(v.toFixed(1))+" "+u:"Unavailable";
+const variables="temperature_2m,weather_code,rain,showers,precipitation_probability,wind_speed_10m,wind_direction_10m,cloud_cover";
+const records=new Map();
+let city=cities[0],time=istNow(),layer="temp",generation=0,searchSeq=0,marineSeq=0;
+let pins=stored("pins"),recent=stored("recent");
+function stored(key){
+  try{const v=JSON.parse(localStorage.getItem("mausam."+key)||"[]");return Array.isArray(v)?v.filter(p=>typeof p.name==="string"&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)):[];}catch{return [];}
 }
-function selectCity(i) {
-  selected = i; el("city").value = cityKeys[i]; el("mapCity").value = cityKeys[i]; render(); refresh(false);
+function save(key,items){try{localStorage.setItem("mausam."+key,JSON.stringify(items));}catch{}}
+function button(label,action){
+  const b=document.createElement("button");b.type="button";b.textContent=label;b.onclick=action;return b;
 }
-let request = 0;
-async function refreshAirQuality(city,seq) {
-  el("aqi").textContent="Loading…";
-  el("aqiTime").textContent="";
-  try {
-    const {value,time}=await AtlasData.airQuality(city);
-    if(seq!==request) return;
-    const bands=[[50,"Good"],[100,"Moderate"],[150,"Unhealthy for sensitive groups"],
-      [200,"Unhealthy"],[300,"Very unhealthy"],[Infinity,"Hazardous"]];
-    el("aqi").textContent=value+" · "+bands.find(([limit])=>value<=limit)[1];
-    el("aqiTime").textContent="CAMS model estimate via Open-Meteo · "+time.replace("T"," ")+" IST";
-  } catch {
-    if(seq===request) el("aqi").textContent="Unavailable";
+function weather(code,night=false){
+  if(!Number.isFinite(code))return ["","Condition unavailable"];
+  if(code<=1)return [night?"☾":"☀",code===0?"Clear":"Mostly clear"];
+  if(code<=3)return ["☁",code===2?"Partly cloudy":"Overcast"];
+  if(code<=48)return ["≋","Fog"];
+  if(code<=57)return ["☂","Drizzle"];
+  if(code<=67)return ["☂","Rain"];
+  if(code<=77||code===85||code===86)return ["❄","Snow"];
+  if(code<=82)return ["☂","Showers"];
+  return ["ϟ","Thunderstorm"];
+}
+function read(h,k,t=time){return AtlasMap.value(h,t,k);}
+function dateOptions(){
+  const today=istNow().slice(0,10);
+  return Array.from({length:7},(_,i)=>dayOffset(today,i));
+}
+function changeDay(day){
+  time=day===istNow().slice(0,10)?istNow():day+"T12:00";render();
+}
+function selectPlace(p,remember=true){
+  city=cities.find(c=>c.id===p.id||Math.abs(c.lat-p.lat)<.001&&Math.abs(c.lon-p.lon)<.001)||p;
+  if(!cities.includes(city))cities.push(city);
+  if(remember){recent=[city,...recent.filter(c=>c.id!==city.id)].slice(0,6);save("recent",recent);}
+  ++searchSeq;el("placeResults").replaceChildren();el("placeName").value="";el("placeStatus").textContent="";
+  refresh();
+}
+function coordinates(lat,lon){
+  if(lat<39-475/14||lat>39||lon<82.5-380/12.8||lon>82.5+380/12.8){el("placeStatus").textContent="Choose a point inside the regional map.";return;}
+  lat=Number(lat.toFixed(4));lon=Number(lon.toFixed(4));
+  const near=window.indiaPlaces.find(p=>Math.hypot(p[2]-lat,p[3]-lon)<.1);
+  const name=near?"Near "+near[1]:lat.toFixed(2)+"°N, "+lon.toFixed(2)+"°E";
+  selectPlace({id:"pin-"+lat+","+lon,name,lat,lon});
+}
+const paintMap=AtlasMap.mount(coordinates,stamp=>{time=stamp;render();});
+function updateMap(force=false){
+  const record=records.get(city.id);
+  const series=layer==="sst"?record?.sea:record?.hourly;
+  return paintMap(city,layer,time,read(series,layer),force);
+}
+async function loadMarine(){
+  const seq=++marineSeq;
+  if(layer!=="sst"||!AtlasMap.ocean(city.lat,city.lon))return;
+  const r=records.get(city.id);
+  try{const [h]=await AtlasMap.sample([city],"sea_surface_temperature",istNow().slice(0,10),true,7);
+    if(seq===marineSeq){r.sea=h;r.seaError=false;render();}
+  }catch{if(seq===marineSeq){r.seaError=true;render();}}
+}
+let previousCurrentHour=istNow();
+function refresh(){
+  if(time===previousCurrentHour)time=istNow();
+  previousCurrentHour=istNow();
+  const p=city,seq=++generation,today=istNow().slice(0,10);
+  if(time.slice(0,10)<today)time=istNow();
+  const r=records.get(p.id)||{};records.set(p.id,r);
+  r.pending=new Set(["daily","hourly","aqi"]);r.errors={};r.seaError=false;
+  function settle(key,task){
+    task.then(v=>{if(seq===generation){r[key]=v;if(key==="hourly")r.hourlyUpdated=new Date();}})
+      .catch(()=>{if(seq===generation)r.errors[key]=true;})
+      .finally(()=>{if(seq===generation){r.pending.delete(key);render();}});
   }
+  render();
+  AtlasData.snapshot(p).then(v=>{if(seq===generation&&!r.daily&&v?.days.some(d=>d.date>=today)){r.daily=v;render();}}).catch(()=>{});
+  settle("daily",AtlasData.load(p));
+  settle("hourly",AtlasMap.sample([p],variables,today,false,7).then(rows=>rows[0]));
+  settle("aqi",AtlasData.airQuality(p));
+  loadMarine();
 }
-async function refresh(force) {
-  const seq = ++request, i = selected;
-  loading = true; message = ""; render();
-  void refreshAirQuality(cities[i],seq);
-  try {
-    const data = await AtlasData.load(cities[i], force);
-    if (data?.days?.length) forecasts.set(cities[i].id, data);
-    else throw Error("Forecast unavailable");
-  } catch { if (request === seq) message = "Live update unavailable"; }
-  if (request === seq) { loading = false; render(); }
-}
-function render() {
-  const data = available(selected), days = data?.days || [];
-  if (day >= days.length) day = 0;
-  const d = days[day];
-  el("day").replaceChildren(...days.map((x,i) => new Option(dateLabel(x.date),i)));
-  el("day").value = day; el("day").disabled = !d;
-  const mapValues = cities.map((_,i) => available(i)?.days.find(x => x.date === d?.date)?.[metric] ?? null);
-  drawAtlasMap(el("map"),cities,selected,mapValues,metric,selectCity,(lat,lon)=>{
-    chooseCoordinates(lat,lon,true);
-  },d?.date,choosePlace,d?.low);
-  const [label,unit] = fields[metric];
-  el("layerLabel").textContent = (metric==="temp" ? "Max / min temperature" : label) + " · " + unit;
-  el("mainValue").textContent = format(d?.[metric]); el("mainUnit").textContent = unit;
-  el("mainLabel").textContent = label; el("date").textContent = d ? dateLabel(d.date,true) : "Forecast pending";
-  el("metrics").innerHTML = Object.entries(fields).filter(([k]) => k !== metric).map(([k,[l,u]]) =>
-    '<div class="metric"><span>'+l+'</span><b>'+format(d?.[k])+' '+u+'</b></div>').join("");
-  el("source").textContent = [data?.source,loading ? "Checking live data…" : message].filter(Boolean).join(" · ") || "Data unavailable";
-  el("updated").textContent = data?.updated ? [data.provider, data.imd, "Retrieved " + new Date(data.updated).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})+" IST"].filter(Boolean).join(" · ") : "";
-  const models = d ? Object.entries(d.models || {}) : [];
-  if(d) models.push([d.models?.IMD ? "Selected forecast (IMD temperature)" : "Forecast blend",d]);
-  el("rows").replaceChildren(...models.map(([name,values]) => {
-    const row = document.createElement("tr");
-    [name,...Object.keys(fields).map(k => format(values[k])+" "+fields[k][1])].forEach(v => {
-      const cell = row.insertCell(); cell.textContent = v;
-    }); return row;
-  }));
-  el("method").textContent = data?.method || "";
-  const retrieval=data?.updated ? new Date(data.updated).toLocaleString("en-IN",{timeZone:"Asia/Kolkata"})+" IST" : "";
-  el("comparisonStatus").textContent=[cities[selected].name,d?.date,
-    loading?"Checking latest model runs…":message,data?.source,retrieval && "Retrieved "+retrieval,
-    "Auto-refresh every 15 min"].filter(Boolean).join(" · ");
-  const ev = data?.evaluation?.[metric];
-  const quality = el("quality");
-  quality.textContent = "";
-  if (Number.isFinite(ev?.mae)) {
-    const title = document.createElement("strong");
-    title.textContent = label + " · Learned model weights";
-    const weights = document.createElement("div"); weights.className = "weights";
-    for (const [name, weight] of Object.entries(ev.weights)) {
-      const item = document.createElement("span");
-      item.textContent = name + " " + Math.round(weight * 100) + "%";
-      weights.append(item);
-    }
-    const summary = document.createElement("p");
-    summary.textContent = "24-hour lead against ERA5 reanalysis. Trained on "+ev.trainN+" days and tested on "+ev.n+" later days ("+ev.testStart+" to "+ev.testEnd+"). Mean absolute error: "+ev.mae.toFixed(2)+" "+unit+" for the blend and "+ev.baselineMae.toFixed(2)+" "+unit+" for the equal-weight baseline. The same weights are used for later forecast days.";
-    quality.append(title,weights,summary);
-  } else quality.textContent = loading ? "Checking historical model performance…" : "Insufficient historical data for this comparison.";
-  el("outlook").replaceChildren(...days.map((x,i) => {
-    const b=document.createElement("button"); b.textContent=dateLabel(x.date);
-    const v=document.createElement("strong"); v.textContent=metric==="temp" ? "Max "+format(x.temp)+" °C · Min "+format(x.low)+" °C" : format(x[metric])+" "+unit;b.append(v);
-    b.setAttribute("aria-pressed",i===day); b.onclick=()=>{day=i;render()};return b;
-  }));
-}
-function directoryPlace([id,name,lat,lon]){
-  return {id:"geo-"+id,name,lat,lon,label:name};
-}
-function chooseCoordinates(lat,lon,mapTap=false){
-  let nearest, distanceKm=Infinity;
-  const lonScale=Math.cos(lat*Math.PI/180);
-  for(const p of window.indiaPlaces){
-    const km=111.2*Math.hypot(p[2]-lat,(p[3]-lon)*lonScale);
-    if(km<distanceKm){nearest=p;distanceKm=km;}
+function waiting(target,on){target.classList.toggle("skeleton",Boolean(on));}
+function render(){
+  const r=records.get(city.id)||{},h=r.hourly,dates=dateOptions(),day=time.slice(0,10);
+  const d=r.daily?.days.find(v=>v.date===day),temp=read(h,"temp");
+  const options=[...new Map([...cities.slice(0,8),...pins,...recent,city].map(p=>[p.id,p])).values()];
+  el("city").replaceChildren(...options.map(p=>new Option(p.name,p.id)));el("city").value=city.id;
+  el("day").replaceChildren(...dates.map(v=>new Option(labelDate(v),v)));el("day").value=day;
+  el("date").textContent=labelDate(day)+" · "+atlasClock(time)+" IST";
+  el("mainValue").textContent=Number.isFinite(temp)?Math.round(temp):r.pending?.has("hourly")?"":"N/A";
+  waiting(el("mainValue"),!Number.isFinite(temp)&&r.pending?.has("hourly"));
+  el("mainUnit").hidden=!Number.isFinite(temp);
+  const cond=weather(read(h,"weather_code"),time.slice(11,13)<6||time.slice(11,13)>=19);
+  el("mainLabel").textContent=Number.isFinite(temp)?cond.join(" ")+" · "+(time===istNow()?"Current hour":"Forecast hour"):"Hourly air temperature";
+  const [name,unit]=AtlasMap.layers[layer], sv=read(layer==="sst"?r.sea:h,layer);
+  el("layerReading").textContent=layer==="temp"?"":layer==="sst"&&!AtlasMap.ocean(city.lat,city.lon)?"SST is available over the ocean." : "Open-Meteo point forecast · "+name+" · "+(layer==="sst"&&!r.sea&&!r.seaError?"Loading…":format(sv,unit));
+  el("metrics").replaceChildren();
+  for(const [label,v,u] of [["Day high",d?.temp,"°C"],["Night low",d?.low,"°C"],["Daily precipitation",d?.rain,"mm"],["Wind this hour",read(h,"wind"),"km/h"]]){
+    const row=document.createElement("div");row.className="metric";row.textContent=label;
+    const b=document.createElement("b");const pending=r.pending?.has(label.startsWith("Wind")?"hourly":"daily");
+    b.textContent=Number.isFinite(v)||!pending?format(v,u):"";waiting(b,pending&&!Number.isFinite(v));row.append(b);el("metrics").append(row);
   }
-  if(!nearest || distanceKm>75){
-    el("placeStatus").textContent="No nearby Indian place found. Tap closer to a town or search by name.";
-    return;
-  }
-  const place=directoryPlace(nearest);
-  if(mapTap){
-    choosePlace(place);
-    el("placeStatus").textContent="Selected "+place.name+" · "+distanceKm.toFixed(1)+" km from the tapped point.";
-  }else{
-    const name="Point near "+place.name;
-    choosePlace({id:"pin-"+lat+","+lon,name,label:name,lat,lon});
-    el("placeStatus").textContent=name+" · Forecast for the entered coordinates.";
-  }
+  const aq=r.aqi?.value;
+  const category=aq<=50?"Good":aq<=100?"Moderate":aq<=150?"Unhealthy for sensitive groups":aq<=200?"Unhealthy":aq<=300?"Very unhealthy":"Hazardous";
+  el("aqi").textContent=Number.isFinite(aq)?aq+" · "+category:r.pending?.has("aqi")?"":"Unavailable";
+  waiting(el("aqi"),!Number.isFinite(aq)&&r.pending?.has("aqi"));
+  el("aqiTime").textContent=r.aqi?"CAMS · "+atlasLocalStamp(r.aqi.time)+" IST"+(r.errors?.aqi?" · refresh failed":""):"";
+  const alerts=[],prob=read(h,"precipitation_probability"),wind=read(h,"wind");
+  if(aq>150)alerts.push("Elevated US AQI · "+aq);
+  if(prob>=75)alerts.push(prob+"% precipitation chance at "+atlasClock(time));
+  if(wind>=40)alerts.push("Strong winds · "+format(wind,"km/h")+" at "+atlasClock(time));
+  el("alerts").textContent=alerts.join("  •  ");
+  el("source").textContent=r.errors?.hourly?"Hourly refresh unavailable":r.hourlyUpdated?"Hourly data · Open-Meteo":"Open-Meteo forecast";
+  el("updated").textContent=r.hourlyUpdated?"Updated "+atlasInstantStamp(r.hourlyUpdated)+" IST":"";
+  const pinned=pins.some(p=>p.id===city.id);el("pin").textContent=pinned?"★ Pinned":"☆ Pin location";el("pin").setAttribute("aria-pressed",pinned);
+  el("saved").replaceChildren(...pins.map(p=>button("★ "+p.name,()=>selectPlace(p))));
+  updateMap();
+  renderComparison(d,r);
+  renderTimeline(dates,r);
 }
-function choosePlace(place){
-  let i=cities.findIndex(c=>c.id===place.id || (!place.id.startsWith("pin-") && c.name.toLowerCase()===place.name.toLowerCase() &&
-    Math.abs(c.lat-place.lat)<0.12 && Math.abs(c.lon-place.lon)<0.12));
-  if(i<0){
-    i=cities.push(place)-1;
-    cityKeys[i]=registerLocation(place);
-  }
-  searchSequence++;el("placeResults").replaceChildren();el("placeStatus").textContent=place.label;
-  selectCity(i);
+function dailyBlend(day){
+  if(!day)return null;
+  return {...day,temp:"blendTemp" in day?day.blendTemp:day.temp};
 }
-const directoryById=new Map(window.indiaPlaces.map(p=>["geo-"+p[0],p]));
-const collator = new Intl.Collator("en-IN",{sensitivity:"base",numeric:true});
-const selectors=[el("city"),el("mapCity")];
-const cityKeys=[];
-function registerLocation(place){
-  if(directoryById.has(place.id)) return place.id;
-  if(!place.id.startsWith("pin-")){
-    const match=window.indiaPlaces.find(p=>collator.compare(p[1],place.name)===0 &&
-      Math.abs(p[2]-place.lat)<0.12 && Math.abs(p[3]-place.lon)<0.12);
-    if(match) return "geo-"+match[0];
-  }
-  for(const selector of selectors){
-    const next=Array.from(selector.options).find(o=>collator.compare(o.text,place.name)>0);
-    selector.add(new Option(place.name,place.id),next || null);
-  }
-  return place.id;
-}
-const ordered=[...window.indiaPlaces].sort((a,b)=>collator.compare(a[1],b[1]));
-for(const selector of selectors){
-  const options=document.createDocumentFragment();
-  for(const [id,name] of ordered) options.append(new Option(name,"geo-"+id));
-  selector.replaceChildren(options);
-  selector.onchange=()=>{
-    const i=cityKeys.indexOf(selector.value);
-    if(i>=0) selectCity(i);
-    else choosePlace(directoryPlace(directoryById.get(selector.value)));
+function renderComparison(d,r){
+  const rows=el("rows");rows.replaceChildren();
+  el("comparisonStatus").textContent=city.name+" · "+labelDate(time.slice(0,10))+" · "+(d?r.daily.source||"Open-Meteo":r.pending?.has("daily")?"Loading model runs…":"Model forecast unavailable for this date");
+  el("method").textContent=d?r.daily.method:"";el("quality").replaceChildren();
+  if(!d)return;
+  const models=Object.entries(d.models||{}).filter(([name])=>name!=="IMD");
+  const row=(name,values,cls="")=>{
+    const tr=rows.insertRow();tr.className=cls;tr.insertCell().textContent=name;
+    Object.entries(units).forEach(([key,u])=>{tr.insertCell().textContent=format(values[key],u);});
   };
-}
-cities.forEach((c,i)=>{cityKeys[i]=registerLocation(c);});
-for(const selector of selectors) selector.value=cityKeys[selected];
-let searchSequence = 0;
-el("placeName").oninput = () => {
-  searchSequence++;
-  el("placeResults").replaceChildren();
-  el("placeStatus").textContent = "";
-};
-el("placeForm").onsubmit = async event => {
-  event.preventDefault();
-  const seq = ++searchSequence;
-  const name = el("placeName").value.trim();
-  const coords=name.match(/^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/);
-  if(coords){chooseCoordinates(Number(coords[1]),Number(coords[2]));return;}
-  el("placeResults").replaceChildren();
-  if (name.length < 2) {el("placeStatus").textContent="Enter at least two letters.";return;}
-  el("placeStatus").textContent = "Searching India…";
-  try {
-    const matches = await AtlasData.searchCities(name);
-    if (seq !== searchSequence) return;
-    el("placeStatus").textContent = matches.length ? "Select a location" : "No matches. Try another spelling.";
-    for (const place of matches) {
-      const b=document.createElement("button"); b.type="button"; b.textContent=place.label;
-      b.onclick=()=>choosePlace(place);
-      el("placeResults").append(b);
-    }
-  } catch {
-    if(seq===searchSequence) el("placeStatus").textContent="City search unavailable. Check your connection and try again.";
+  models.forEach(([name,v])=>row(name,v));
+  if(d.models.IMD)row("IMD guidance",d.models.IMD);
+  row("Forecast blend",dailyBlend(d),"blend");
+  const details=document.createElement("details"),summary=document.createElement("summary");
+  summary.textContent="How the blend is weighted";details.append(summary);
+  details.open=weightsOpen;details.ontoggle=()=>{if(details.isConnected)weightsOpen=details.open;};
+  for(const [k,label] of Object.entries(metricNames)){
+    const ev=r.daily.evaluation?.[k],p=document.createElement("p");
+    p.textContent=label+" · "+(ev?.weights?Object.entries(ev.weights).map(([m,w])=>m+" "+Math.round(100*w)+"%").join(" / "):"Equal weights across available models");
+    if(Number.isFinite(ev?.mae))p.textContent+=" · Test MAE "+format(ev.mae,units[k])+" across "+ev.n+" days (equal weights "+format(ev.baselineMae,units[k])+")";
+    details.append(p);
   }
-};
-el("day").onchange=e=>{day=Number(e.target.value);render()};
+  const note=document.createElement("p");note.textContent="Weights are fitted per metric against ERA5 reanalysis using previous-day forecasts.";details.append(note);el("quality").append(details);
+}
+let weightsOpen=true;
+function renderTimeline(dates,r){
+  const h=r.hourly,day=time.slice(0,10),today=istNow().slice(0,10);
+  el("outlook").replaceChildren(...dates.map(v=>{
+    const d=dailyBlend(r.daily?.days.find(item=>item.date===v)),code=h?.daily?.weather_code?.[h.daily.time.indexOf(v)];
+    const b=button(labelDate(v),()=>changeDay(v)),condition=document.createElement("span"),temps=document.createElement("strong"),rain=document.createElement("small");
+    condition.textContent=weather(code).join(" ");temps.textContent=d?format(d.temp,"°C")+" / "+format(d.low,"°C"):r.pending?.has("daily")?"":"Daily data unavailable";
+    waiting(temps,!d&&r.pending?.has("daily"));rain.textContent=d?format(d.rain,"mm")+" precip.":"";
+    b.append(condition,temps,rain);b.setAttribute("aria-pressed",v===day);return b;
+  }));
+  const strip=el("hours"),scroll=strip.scrollLeft;
+  el("hourTitle").textContent=day===today?"Next 48 hours · IST":labelDate(day)+" · hourly forecast (IST)";
+  const times=(h?.time||[]).filter(t=>day===today?t>=istNow():t.startsWith(day)).slice(0,day===today?48:24);
+  strip.replaceChildren(...times.map(t=>{
+    const b=button((t.endsWith("T00:00")?labelDate(t.slice(0,10))+" ":"")+atlasClock(t),()=>{time=t;render();});
+    const v=document.createElement("strong");v.textContent=format(read(h,"temp",t),"°C");b.append(v);b.setAttribute("aria-pressed",t===time);return b;
+  }));strip.scrollLeft=scroll;
+  if(!times.length)strip.textContent=r.pending?.has("hourly")?"Loading hourly forecast…":"Hourly forecast unavailable.";
+}
+el("day").onchange=e=>changeDay(e.target.value);
+el("city").onchange=e=>selectPlace([...cities,...pins,...recent].find(p=>p.id===e.target.value));
+el("pin").onclick=()=>{pins=pins.some(p=>p.id===city.id)?pins.filter(p=>p.id!==city.id):[city,...pins];save("pins",pins);render();};
+el("retry").onclick=refresh;
+el("coverage").onclick=()=>updateMap(true);
 document.querySelectorAll("[data-key]").forEach(b=>b.onclick=()=>{
-  metric=b.dataset.key; document.querySelectorAll("[data-key]").forEach(x=>x.setAttribute("aria-pressed",x===b));render();
+  layer=b.dataset.key;document.querySelectorAll("[data-key]").forEach(n=>n.setAttribute("aria-pressed",n===b));
+  render();loadMarine();
 });
-renderCyclone(el("cyclone"));
-(async()=>{
-  await Promise.all(cities.map(async c=>{try{const d=await AtlasData.snapshot(c);if(d?.days?.length)forecasts.set(c.id,d)}catch{}}));
-  render(); refresh(false);
-  setInterval(() => { if (!document.hidden && !loading) refresh(true); }, 900000);
-})();
+const aliases={bangalore:"bengaluru",bombay:"mumbai",madras:"chennai",calcutta:"kolkata"};
+function suggestions(places){
+  el("placeResults").replaceChildren(...places.slice(0,8).map(p=>button(p.label||p.name,()=>selectPlace(p))));
+}
+function localSearch(q){
+  q=aliases[q]||q;if(!q)return recent;
+  return window.indiaPlaces.map(([id,name,lat,lon])=>{
+    const n=name.toLowerCase();let i=0;for(const c of n)if(c===q[i])i++;
+    const score=n===q?0:n.startsWith(q)?1:n.includes(q)?2:i===q.length?3:9;
+    return {id:"geo-"+id,name,lat,lon,score};
+  }).filter(p=>p.score<9).sort((a,b)=>a.score-b.score||a.name.length-b.name.length);
+}
+el("placeName").onfocus=()=>{if(!el("placeName").value)suggestions(recent);};
+el("placeName").oninput=e=>{++searchSeq;el("placeStatus").textContent="";suggestions(localSearch(e.target.value.trim().toLowerCase()));};
+el("placeForm").onsubmit=async e=>{
+  e.preventDefault();const seq=++searchSeq,q=el("placeName").value.trim();
+  const coords=q.match(/^([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)$/);
+  if(coords){coordinates(+coords[1],+coords[2]);return;}
+  const local=localSearch(q.toLowerCase());suggestions(local);
+  try{const found=await AtlasData.searchCities(q);if(seq!==searchSeq)return;
+    const unique=new Map();
+    for(const p of [...found,...local])if(!unique.has(p.id))unique.set(p.id,p);
+    suggestions([...unique.values()]);
+    el("placeStatus").textContent=found.length||local.length?"Select a place":"No matches.";
+  }catch{if(seq===searchSeq)el("placeStatus").textContent=local.length?"Showing local matches":"Place search unavailable.";}
+};
+renderCyclone(el("cyclone"));refresh();
+setInterval(()=>{if(!document.hidden){updateMap(true);refresh();}},900000);
