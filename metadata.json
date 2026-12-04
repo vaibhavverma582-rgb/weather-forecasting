@@ -1,0 +1,5 @@
+{
+  "name": "Mausam Atlas",
+  "description": "Calibrated multi-model Indian weather ensemble dashboard with ERA5 verification and live UCAR/HYCOM NetCDF grid relay.",
+  "requestFramePermissions": []
+}
